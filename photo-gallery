@@ -548,6 +548,14 @@ def make_handler(app, title):
                 return reply(400, {"error": "bad request"})
             if fid not in app.frames:
                 return reply(404, {"error": "no such frame"})
+            # Behind a local HTTPS proxy (tailscale serve), every client
+            # arrives from this machine, so the address check below would let
+            # any tailnet device write our clipboard. Refuse anything proxied:
+            # the proxy always adds these headers, and an HTTPS page copies in
+            # the browser anyway. A direct client sending them only locks itself out.
+            if any(self.headers.get(h) for h in ("X-Forwarded-For", "X-Forwarded-Proto",
+                                                  "Forwarded", "Tailscale-Headers-Info")):
+                return reply(403, {"error": "copy over HTTPS happens in the browser, not on the server"})
             # Only a browser on this machine may write this machine's
             # clipboard. It reaches us from loopback or, through the tailnet
             # name, from the very address we are bound to.

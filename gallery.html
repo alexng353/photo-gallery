@@ -643,8 +643,12 @@ async function copyPhoto() {
     if (window.isSecureContext && navigator.clipboard?.write && window.ClipboardItem) {
       // ClipboardItem takes the promise so the write stays inside the key press.
       const png = (async () => {
-        const blob = await (await fetch(fullURL(f.id))).blob();
-        const bm = await createImageBitmap(blob);  // applies EXIF orientation
+        // The frame on screen is already decoded in the prefetch cache; use
+        // it rather than fetching 10-17 MB again. Otherwise (a grid tile)
+        // fetch, which the HTTP cache may answer.
+        const e = fullL.get(fullURL(f.id));
+        const src = e?.state === "ready" ? e.im : await (await fetch(fullURL(f.id))).blob();
+        const bm = await createImageBitmap(src);  // applies EXIF orientation
         const c = new OffscreenCanvas(bm.width, bm.height);
         c.getContext("2d").drawImage(bm, 0, 0); bm.close();
         return c.convertToBlob({ type: "image/png" });
