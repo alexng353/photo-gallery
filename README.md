@@ -10,6 +10,9 @@ so darktable picks them up on import.
   stacked tile.
 - Full-screen view with 1:1 zoom at the clicked point, drag to pan, and an
   EXIF panel.
+- Full screen prefetches and decodes the next 6 and previous 2 frames at full
+  size (two downloads at a time, 14 kept), so flipping shows the full image at
+  once in a fixed box with no layout shift.
 - A darktable-style rating strip (✕ ○ 1–5): click one value or drag across a
   range. Colour chips cycle *only* → *except* → off.
 - Shoots are sections you can fold.
