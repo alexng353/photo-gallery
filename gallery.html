@@ -354,6 +354,7 @@ async function load() {
   $("#size").value = size; document.documentElement.style.setProperty("--thumb", size + "px");
   render();
   $("#topload").hidden = true;
+  openFromURL(true);
 }
 
 // Rating is a contiguous range picked on a darktable-style strip. Colour chips
@@ -657,7 +658,11 @@ async function copyPhoto() {
     }
     toast(`Copied ${f.name}`);
   } catch (e) {
-    toast(`Couldn't copy ${f.name}: ${e.message}`, true);
+    // fetch() rejects with a TypeError only when the server can't be reached,
+    // which in practice means the service is restarting.
+    const why = e instanceof TypeError && /fetch/i.test(e.message)
+      ? "the gallery server didn't answer (restarting?). Try again in a few seconds." : e.message;
+    toast(`Couldn't copy ${f.name}: ${why}`, true);
   }
 }
 
@@ -776,15 +781,79 @@ function prefetchAround() {
   fullL.get(curURL).p.then(rest, rest);
 }
 
-function fsOpenAt(id) {
+// ---------------------------------------------------------------- permalinks
+// Full screen lives at /p/<shoot>/<stem>: names, not ids or positions, so a
+// link survives filters, new shoots and a reordered shoots file. Opening from
+// the grid pushes one history entry; stepping replaces it, so Back closes full
+// screen instead of walking back through every frame.
+const baseTitle = document.title;
+const frameURL = (f) => `/p/${encodeURIComponent(f.folder)}/${encodeURIComponent(f.name)}`;
+
+// The frame named by the URL: a frame, null for no permalink, false for an unknown one.
+function urlFrame() {
+  const m = location.pathname.match(/^\/p\/([^/]+)\/([^/]+)\/?$/);
+  if (!m) return location.pathname.startsWith("/p/") ? false : null;
+  try {
+    const folder = decodeURIComponent(m[1]), name = decodeURIComponent(m[2]);
+    return frames.find((f) => f.folder === folder && f.name === name) || false;
+  } catch { return false; }
+}
+
+// Make a frame navigable: unfold its shoot and expand its stack if needed.
+// A frame the rating/colour filter hides stays hidden; the filter is his.
+function revealFrame(f) {
+  if (!passes(f)) return false;
+  if (folded.has(f.folder)) { folded.delete(f.folder); store.set("folded", [...folded]); render(); }
+  if (!visible.includes(f.id)) { expanded.add(f.group); render(); }
+  return visible.includes(f.id);
+}
+
+function openFromURL(initial) {
+  const f = urlFrame();
+  if (f === null) { if (fsOpen) fsClose(true); return; }
+  if (f === false) {
+    toast("That photo isn't in these shoots", true);
+    history.replaceState(null, "", "/");
+    if (fsOpen) fsClose(true);
+    return;
+  }
+  if (!revealFrame(f)) {
+    toast(`${f.name} is hidden by the current filter (x clears it)`, true);
+    if (initial) history.replaceState(null, "", "/");
+    if (fsOpen) fsClose(true);
+    return;
+  }
+  fsOpenAt(f.id, "none");
+}
+window.addEventListener("popstate", () => { if (frames.length) openFromURL(false); });
+
+function syncURL() {
+  const f = byId.get(cur);
+  if (!fsOpen || !f) return;
+  document.title = `${f.name} · ${baseTitle}`;
+  const url = frameURL(f);
+  if (location.pathname !== url) history.replaceState({ fs: true, pushed: !!history.state?.pushed }, "", url);
+}
+
+function fsOpenAt(id, how = "push") {
   if (!id) return;
+  const f = byId.get(id);
+  if (how === "push" && f && !fsOpen) history.pushState({ fs: true, pushed: true }, "", frameURL(f));
   cur = id; fsOpen = true; $("#fs").hidden = false;
   document.body.style.overflow = "hidden";
   fsShow();
 }
-function fsClose() {
+// fromHistory: the URL already moved (Back, or a bad permalink); leave history alone.
+function fsClose(fromHistory = false) {
   fsOpen = false; loadToken++; setZoom(false); $("#fs").hidden = true; $("#fsload").hidden = true;
   document.body.style.overflow = "";
+  document.title = baseTitle;
+  if (!fromHistory && location.pathname !== "/") {
+    // Opened from the grid: step back onto the grid's own entry. Opened from
+    // a typed or reloaded link: there is no such entry, so rewrite this one.
+    if (history.state?.pushed) history.back();
+    else history.replaceState(null, "", "/");
+  }
   highlight();
 }
 
@@ -805,6 +874,7 @@ function fsShow() {
   }
   fsInfo();
   highlight(false);
+  syncURL();
 }
 
 // Swap the decoded full image in. If the stage was zoomed on the thumbnail,

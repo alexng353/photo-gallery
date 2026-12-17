@@ -70,6 +70,13 @@ address.
 | `x` | clear every filter |
 | `?` | help |
 
+Full screen keeps the photo in the address bar as `/p/<shoot>/<file stem>`
+(for example `/p/2026-11-14%20tokyo%20day%202/DSC01907`), so a reload or a
+shared link opens that photo again. Opening from the grid adds one history
+entry and stepping replaces it, so Back closes full screen. A link into a
+folded shoot or a collapsed stack unfolds or expands it; a photo the rating or
+colour filter hides stays on the grid with a note.
+
 ### Copying a photo
 
 Over HTTPS or `localhost` the page writes the PNG to the clipboard itself.
