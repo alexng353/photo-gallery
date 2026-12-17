@@ -631,28 +631,280 @@ function undo(redo = false) {
 }
 
 // Copy the current frame as a full-size PNG. A secure context (HTTPS,
-// localhost) can use the async clipboard directly. Plain HTTP over the tailnet
-// cannot, so there the server puts it on its own Wayland clipboard, which it
-// only does for a browser on the same machine.
+// localhost) writes the clipboard directly. OffscreenCanvas.convertToBlob()
+// runs single-threaded zlib (~1.2 s) and Chromium's Blink ClipboardImageWriter
+// immediately decodes the PNG back to an SkBitmap (~300-450 ms) before Ozone
+// re-encodes it for the OS clipboard. Instead, a Web Worker decodes the cached
+// JPEG via WebCodecs ImageDecoder (bypassing canvas readback) and packs an
+// uncompressed (store-mode) RGB24 PNG (~250 ms cold, ~55 ms clipboard.write).
+// Pausing on a lightbox frame pre-encodes it in the background so Ctrl+C is
+// near-instant while keeping full 24 MP quality. Plain HTTP over the tailnet
+// cannot use the async clipboard, so there POST /api/copy writes Wayland
+// directly on the server (same machine only).
+const PNG_WORKER_SRC = `"use strict";
+const T0 = new Uint32Array(256), T1 = new Uint32Array(256), T2 = new Uint32Array(256), T3 = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  T0[n] = c >>> 0;
+}
+for (let n = 0; n < 256; n++) {
+  T1[n] = (T0[n] >>> 8) ^ T0[T0[n] & 0xff];
+  T2[n] = (T1[n] >>> 8) ^ T0[T1[n] & 0xff];
+  T3[n] = (T2[n] >>> 8) ^ T0[T2[n] & 0xff];
+}
+function crc32(buf, start, len) {
+  let c = 0xffffffff, i = start;
+  const end4 = start + (len & ~3);
+  while (i < end4) {
+    c ^= buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24);
+    c = T3[c & 0xff] ^ T2[(c >>> 8) & 0xff] ^ T1[(c >>> 16) & 0xff] ^ T0[(c >>> 24) & 0xff];
+    i += 4;
+  }
+  const end = start + len;
+  while (i < end) c = T0[(c ^ buf[i++]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+// Uncompressed (deflate stored blocks) RGB24 PNG with EXIF rotation/flip.
+// Per WebCodecs VideoFrame spec, clockwise rotation applies before horizontal flip.
+function encodeStorePNG(rgba, srcW, srcH, rotation, flip) {
+  const swap = rotation === 90 || rotation === 270;
+  const w = swap ? srcH : srcW, h = swap ? srcW : srcH;
+  const rowBytes = w * 3 + 1, rawLen = rowBytes * h, blockMax = 65535;
+  const numBlocks = Math.ceil(rawLen / blockMax);
+  const zlibLen = 2 + numBlocks * 5 + rawLen + 4;
+  const out = new Uint8Array(8 + 25 + 12 + zlibLen + 12);
+  const dv = new DataView(out.buffer);
+  out.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+  let p = 8;
+  dv.setUint32(p, 13); p += 4;
+  out.set([73, 72, 68, 82], p);
+  dv.setUint32(p + 4, w); dv.setUint32(p + 8, h);
+  out[p + 12] = 8; out[p + 13] = 2; // 8-bit opaque RGB
+  dv.setUint32(p + 17, crc32(out, p, 17)); p += 21;
+  dv.setUint32(p, zlibLen); p += 4;
+  const idatStart = p;
+  out.set([73, 68, 65, 84], p); p += 4;
+  out[p++] = 0x78; out[p++] = 0x01;
+  const stride = srcW * 4;
+  let baseIdx, stepX, stepY;
+  if (rotation === 0) {
+    baseIdx = flip ? (srcW - 1) * 4 : 0; stepX = flip ? -4 : 4; stepY = stride;
+  } else if (rotation === 90) {
+    baseIdx = flip ? 0 : (srcH - 1) * stride; stepX = flip ? stride : -stride; stepY = 4;
+  } else if (rotation === 180) {
+    baseIdx = (srcH - 1) * stride + (flip ? 0 : (srcW - 1) * 4); stepX = flip ? 4 : -4; stepY = -stride;
+  } else {
+    baseIdx = (srcW - 1) * 4 + (flip ? (srcH - 1) * stride : 0); stepX = flip ? -stride : stride; stepY = -4;
+  }
+  let s1 = 1, s2 = 0, remaining = rawLen, col = 0, srcRowBase = baseIdx;
+  while (remaining > 0) {
+    const blen = remaining > blockMax ? blockMax : remaining;
+    remaining -= blen;
+    out[p++] = remaining === 0 ? 1 : 0;
+    out[p++] = blen & 0xff; out[p++] = (blen >>> 8) & 0xff;
+    const nlen = (~blen) & 0xffff;
+    out[p++] = nlen & 0xff; out[p++] = (nlen >>> 8) & 0xff;
+    const blockStart = p;
+    let left = blen;
+    while (left > 0) {
+      if (col === 0) { out[p++] = 0; col = 1; left--; continue; }
+      const rowLeft = rowBytes - col;
+      let chunk = left < rowLeft ? left : rowLeft;
+      let px = ((col - 1) / 3) | 0, ch = (col - 1) % 3, sIdx = srcRowBase + px * stepX;
+      if (ch !== 0) {
+        while (chunk > 0 && ch < 3) { out[p++] = rgba[sIdx + ch]; ch++; col++; chunk--; left--; }
+        if (ch === 3) sIdx += stepX;
+      }
+      const nPx = (chunk / 3) | 0;
+      for (let i = 0; i < nPx; i++) {
+        out[p] = rgba[sIdx]; out[p + 1] = rgba[sIdx + 1]; out[p + 2] = rgba[sIdx + 2]; p += 3; sIdx += stepX;
+      }
+      const done = nPx * 3; col += done; chunk -= done; left -= done;
+      ch = 0;
+      while (chunk > 0) { out[p++] = rgba[sIdx + ch]; ch++; col++; chunk--; left--; }
+      if (col === rowBytes) { col = 0; srcRowBase += stepY; }
+    }
+    let i = blockStart, end = p;
+    while (i < end) {
+      let cend = i + 5552; if (cend > end) cend = end;
+      for (; i < cend; i++) { s1 += out[i]; s2 += s1; }
+      s1 %= 65521; s2 %= 65521;
+    }
+  }
+  dv.setUint32(p, ((s2 << 16) | s1) >>> 0); p += 4;
+  dv.setUint32(p, crc32(out, idatStart, 4 + zlibLen)); p += 4;
+  dv.setUint32(p, 0); p += 4;
+  out.set([73, 69, 78, 68], p);
+  dv.setUint32(p + 4, crc32(out, p, 4));
+  return new Blob([out], { type: "image/png" });
+}
+const canceled = new Set();
+let chain = Promise.resolve();
+async function runJob(id, url) {
+  if (canceled.has(id)) { canceled.delete(id); self.postMessage({ id, canceled: true }); return; }
+  try {
+    const resp = await fetch(url, { cache: "force-cache" });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const type = (resp.headers.get("Content-Type") || "image/jpeg").split(";")[0].trim();
+    const ab = await resp.arrayBuffer();
+    if (canceled.has(id)) { canceled.delete(id); self.postMessage({ id, canceled: true }); return; }
+    let blob = null;
+    if (typeof ImageDecoder !== "undefined") {
+      let dec = null, vf = null;
+      try {
+        dec = new ImageDecoder({ data: ab, type });
+        vf = (await dec.decode()).image;
+        if (canceled.has(id)) { canceled.delete(id); self.postMessage({ id, canceled: true }); return; }
+        const rot = vf.rotation || 0, flip = !!vf.flip;
+        const cw = vf.codedWidth, ch = vf.codedHeight;
+        const buf = new Uint8Array(vf.allocationSize({ format: "RGBA" }));
+        await vf.copyTo(buf, { format: "RGBA" });
+        vf.close(); vf = null; dec.close(); dec = null;
+        if (canceled.has(id)) { canceled.delete(id); self.postMessage({ id, canceled: true }); return; }
+        blob = encodeStorePNG(buf, cw, ch, rot, flip);
+      } catch {
+        // Fall through to createImageBitmap + OffscreenCanvas below.
+      } finally {
+        if (vf) vf.close();
+        if (dec) dec.close();
+      }
+    }
+    if (!blob) {
+      const bm = await createImageBitmap(new Blob([ab], { type }));
+      const w = bm.width, h = bm.height;
+      const c = new OffscreenCanvas(w, h);
+      const ctx = c.getContext("2d", { alpha: false, willReadFrequently: true });
+      ctx.drawImage(bm, 0, 0); bm.close();
+      blob = encodeStorePNG(ctx.getImageData(0, 0, w, h).data, w, h, 0, false);
+    }
+    self.postMessage({ id, blob });
+  } catch (err) {
+    self.postMessage({ id, error: err?.message || String(err) });
+  }
+}
+self.onmessage = (ev) => {
+  const { id, url, cancel } = ev.data;
+  if (cancel !== undefined) { canceled.add(cancel); return; }
+  chain = chain.then(() => runJob(id, url));
+};`;
+
+const canBrowserCopy = () => !!(window.isSecureContext && navigator.clipboard?.write && window.ClipboardItem);
+let pngWorker = null, pngWorkerFailed = false, pngJobSeq = 0;
+const pngPending = new Map(); // id -> { res, rej }
+// Holds at most one pre-encoded store-mode PNG Blob for the active lightbox frame.
+let pngCache = { url: null, id: 0, blob: null, p: null };
+let warmTimer = 0, copySeq = 0;
+
+function getPngWorker() {
+  if (pngWorker || pngWorkerFailed) return pngWorker;
+  try {
+    pngWorker = new Worker(URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: "text/javascript" })));
+    pngWorker.onmessage = (ev) => {
+      const { id, blob, error, canceled } = ev.data;
+      const h = pngPending.get(id);
+      if (!h) return;
+      pngPending.delete(id);
+      if (canceled) h.rej(new Error("canceled"));
+      else if (error) h.rej(new Error(error));
+      else h.res(blob);
+    };
+    pngWorker.onerror = () => {
+      pngWorkerFailed = true;
+      for (const h of pngPending.values()) h.rej(new Error("PNG worker error"));
+      pngPending.clear();
+      pngWorker = null;
+    };
+  } catch { pngWorkerFailed = true; }
+  return pngWorker;
+}
+
+async function encodePNGFallback(url) {
+  const e = fullL.get(url);
+  const src = e?.state === "ready" ? e.im : await (await fetch(url, { cache: "force-cache" })).blob();
+  const bm = await createImageBitmap(src);
+  const c = new OffscreenCanvas(bm.width, bm.height);
+  c.getContext("2d").drawImage(bm, 0, 0); bm.close();
+  return c.convertToBlob({ type: "image/png" });
+}
+
+function runWorkerEncode(url) {
+  const w = getPngWorker();
+  if (!w) return { id: 0, p: encodePNGFallback(url) };
+  const id = ++pngJobSeq;
+  const abs = new URL(url, location.href).href;
+  const p = new Promise((res, rej) => { pngPending.set(id, { res, rej }); });
+  w.postMessage({ id, url: abs });
+  return { id, p };
+}
+
+function cancelWarmJob() {
+  clearTimeout(warmTimer); warmTimer = 0;
+  if (pngCache.id && !pngCache.blob && pngWorker) {
+    pngWorker.postMessage({ cancel: pngCache.id });
+  }
+}
+
+function clearWarmPNG() {
+  cancelWarmJob();
+  pngCache = { url: null, id: 0, blob: null, p: null };
+}
+
+// Pre-encode the settled lightbox frame after a short pause so rapid arrow-key
+// culling does zero background work, while pausing on a frame makes Ctrl+C instant.
+function scheduleWarmPNG(url) {
+  if (!canBrowserCopy()) return;
+  clearTimeout(warmTimer); warmTimer = 0;
+  if (pngCache.url === url && (pngCache.blob || pngCache.p)) return;
+  warmTimer = setTimeout(() => {
+    warmTimer = 0;
+    if (!fsOpen || fullURL(cur) !== url) return;
+    if (pngCache.url === url && (pngCache.blob || pngCache.p)) return;
+    cancelWarmJob();
+    const { id, p } = runWorkerEncode(url);
+    const entry = { url, id, blob: null, p };
+    pngCache = entry;
+    p.then((blob) => {
+      if (pngCache === entry) entry.blob = blob;
+    }, () => {
+      if (pngCache === entry) pngCache = { url: null, id: 0, blob: null, p: null };
+    });
+  }, 200);
+}
+
+function getPNGForCopy(url) {
+  if (pngCache.url === url) {
+    if (pngCache.blob) return pngCache.blob;
+    if (pngCache.p) return pngCache.p;
+  }
+  cancelWarmJob();
+  const p = (async () => {
+    // If the lightbox is already downloading this frame, wait for it so we hit
+    // the browser HTTP cache instead of firing a second NAS read.
+    const e = fullL.get(url);
+    if (e?.state === "loading") await e.p.catch(() => {});
+    return runWorkerEncode(url).p;
+  })();
+  const entry = { url, id: 0, blob: null, p };
+  if (fsOpen && fullURL(cur) === url) pngCache = entry;
+  p.then((blob) => {
+    if (pngCache === entry) entry.blob = blob;
+  }, () => {
+    if (pngCache === entry) pngCache = { url: null, id: 0, blob: null, p: null };
+  });
+  return p;
+}
+
 async function copyPhoto() {
   const f = byId.get(cur);
   if (!f) return;
-  // Stays up until the copy settles: a cold file through the NAS takes seconds.
-  toast(`Copying ${f.name}…`, false, 60000);
+  const seq = ++copySeq;
+  // Only show the in-progress toast if the copy isn't already near-instant.
+  const slow = setTimeout(() => { if (seq === copySeq) toast(`Copying ${f.name}…`, false, 60000); }, 150);
   try {
-    if (window.isSecureContext && navigator.clipboard?.write && window.ClipboardItem) {
-      // ClipboardItem takes the promise so the write stays inside the key press.
-      const png = (async () => {
-        // The frame on screen is already decoded in the prefetch cache; use
-        // it rather than fetching 10-17 MB again. Otherwise (a grid tile)
-        // fetch, which the HTTP cache may answer.
-        const e = fullL.get(fullURL(f.id));
-        const src = e?.state === "ready" ? e.im : await (await fetch(fullURL(f.id))).blob();
-        const bm = await createImageBitmap(src);  // applies EXIF orientation
-        const c = new OffscreenCanvas(bm.width, bm.height);
-        c.getContext("2d").drawImage(bm, 0, 0); bm.close();
-        return c.convertToBlob({ type: "image/png" });
-      })();
+    if (canBrowserCopy()) {
+      // Pass the Blob or Promise synchronously so clipboard.write keeps the key gesture.
+      const png = getPNGForCopy(fullURL(f.id));
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
     } else {
       const r = await fetch("/api/copy", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -660,13 +912,15 @@ async function copyPhoto() {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
     }
-    toast(`Copied ${f.name}`);
+    if (seq === copySeq) toast(`Copied ${f.name}`);
   } catch (e) {
     // fetch() rejects with a TypeError only when the server can't be reached,
     // which in practice means the service is restarting.
     const why = e instanceof TypeError && /fetch/i.test(e.message)
       ? "the gallery server didn't answer (restarting?). Try again in a few seconds." : e.message;
-    toast(`Couldn't copy ${f.name}: ${why}`, true);
+    if (seq === copySeq) toast(`Couldn't copy ${f.name}: ${why}`, true);
+  } finally {
+    clearTimeout(slow);
   }
 }
 
@@ -849,7 +1103,7 @@ function fsOpenAt(id, how = "push") {
 }
 // fromHistory: the URL already moved (Back, or a bad permalink); leave history alone.
 function fsClose(fromHistory = false) {
-  fsOpen = false; loadToken++; setZoom(false); $("#fs").hidden = true; $("#fsload").hidden = true;
+  fsOpen = false; loadToken++; clearWarmPNG(); setZoom(false); $("#fs").hidden = true; $("#fsload").hidden = true;
   document.body.style.overflow = "";
   document.title = baseTitle;
   if (!fromHistory && location.pathname !== "/") {
@@ -869,11 +1123,14 @@ function fsShow() {
   prefetchAround();
   const url = fullURL(f.id), e = fullL.get(url), spin = $("#spin"), bar = $("#fsload");
   spin.hidden = true;
+  if (pngCache.url !== url) cancelWarmJob();
+  else { clearTimeout(warmTimer); warmTimer = 0; }
   if (e?.state === "ready") {
     fsimg.src = url; bar.hidden = true;
+    scheduleWarmPNG(url);
   } else {
     fsimg.src = thumbURL(f.id); bar.hidden = false;
-    e?.p.then((im) => { if (tok === loadToken) { swapFull(im); bar.hidden = true; } },
+    e?.p.then((im) => { if (tok === loadToken) { swapFull(im); bar.hidden = true; scheduleWarmPNG(url); } },
       () => { if (tok === loadToken) { bar.hidden = true; spin.textContent = "full size failed to load"; spin.hidden = false; } });
   }
   fsInfo();

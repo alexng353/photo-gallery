@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -430,26 +431,67 @@ def make_handler(app, title):
         """Put a frame on this machine's Wayland clipboard as a PNG.
 
         PNG because Chromium and Electron apps (Discord, the browser itself)
-        only paste images offered as image/png on Linux. Level 1 keeps the
-        encode under a second for a 24 MP frame.
+        only paste images offered as image/png on Linux. Uncompressed
+        (compression=0) PNG via libvips autorot takes ~180-280 ms for a 24 MP
+        frame vs ~1.1 s for Pillow level 1, and every PNG decoder decodes it
+        several times faster too.
         """
         if not shutil.which("wl-copy") or not os.environ.get("WAYLAND_DISPLAY"):
             raise RuntimeError("no Wayland clipboard on the server (wl-copy or WAYLAND_DISPLAY missing)")
-        with Image.open(path) as im:
-            im = ImageOps.exif_transpose(im)
-            buf = io.BytesIO()
-            im.save(buf, "PNG", compress_level=1)
-        # wl-copy forks a child that keeps serving the clipboard until
-        # something else is copied. It inherits our stdout/stderr, so piping
-        # them would make run() wait until then; stderr goes to a file instead.
-        with tempfile.TemporaryFile() as err:
-            res = subprocess.run(["wl-copy", "--type", "image/png"], input=buf.getvalue(),
-                                 stdout=subprocess.DEVNULL, stderr=err, timeout=30)
-            if res.returncode:
-                err.seek(0)
-                msg = err.read().decode(errors="replace").strip()
-                raise RuntimeError(f"wl-copy failed: {msg or res.returncode}")
-        return len(buf.getvalue()), im.size
+        tmp_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        tmp = None
+        try:
+            if shutil.which("vips"):
+                fd, tmp = tempfile.mkstemp(prefix="pg-copy-", suffix=".png", dir=tmp_dir)
+                os.close(fd)
+                env = {**os.environ, "VIPS_WARNING": "0", "VIPS_CONCURRENCY": "2"}
+                res = subprocess.run(
+                    ["vips", "autorot", path, f"{tmp}[compression=0,strip,filter=none]"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=30)
+                if res.returncode:
+                    msg = res.stderr.decode(errors="replace").strip()
+                    raise RuntimeError(f"vips failed: {msg or res.returncode}")
+                with open(tmp, "rb") as fh:
+                    hdr = fh.read(24)
+                    size = os.fstat(fh.fileno()).st_size
+                if len(hdr) < 24 or hdr[:8] != b"\x89PNG\r\n\x1a\n":
+                    raise RuntimeError("vips produced invalid PNG")
+                dims = struct.unpack(">II", hdr[16:24])
+                # Open fresh so the kernel fd sits at offset 0 (BufferedReader.seek(0)
+                # can stay inside its read-ahead buffer without calling lseek).
+                # wl-copy forks a child that keeps serving the clipboard until
+                # something else is copied. It inherits our stdout/stderr, so
+                # piping them would make run() wait until then; stderr goes to
+                # a file instead.
+                with open(tmp, "rb") as fh, tempfile.TemporaryFile() as err:
+                    wres = subprocess.run(["wl-copy", "--type", "image/png"], stdin=fh,
+                                          stdout=subprocess.DEVNULL, stderr=err, timeout=30)
+                    if wres.returncode:
+                        err.seek(0)
+                        msg = err.read().decode(errors="replace").strip()
+                        raise RuntimeError(f"wl-copy failed: {msg or wres.returncode}")
+                return size, dims
+
+            with Image.open(path) as im:
+                im = ImageOps.exif_transpose(im)
+                buf = io.BytesIO()
+                im.save(buf, "PNG", compress_level=0)
+                dims = im.size
+            data = buf.getvalue()
+            with tempfile.TemporaryFile() as err:
+                wres = subprocess.run(["wl-copy", "--type", "image/png"], input=data,
+                                      stdout=subprocess.DEVNULL, stderr=err, timeout=30)
+                if wres.returncode:
+                    err.seek(0)
+                    msg = err.read().decode(errors="replace").strip()
+                    raise RuntimeError(f"wl-copy failed: {msg or wres.returncode}")
+            return len(data), dims
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def page():
         # Read per request so edits to the page show up on reload.
