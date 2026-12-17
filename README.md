@@ -11,8 +11,12 @@ so darktable picks them up on import.
 - Full-screen view with 1:1 zoom at the clicked point, drag to pan, and an
   EXIF panel.
 - Full screen prefetches and decodes the next 6 and previous 2 frames at full
-  size (two downloads at a time, 14 kept), so flipping shows the full image at
-  once in a fixed box with no layout shift.
+  size (two downloads at a time, 14 kept, starting once the frame on screen
+  has loaded), so flipping shows the full image at once in a fixed box with no
+  layout shift.
+- While loading, the page shows a skeleton grid and a top progress bar, tiles
+  shimmer until their thumbnail arrives, and full screen shows a thin bar until
+  the full image is decoded.
 - A darktable-style rating strip (✕ ○ 1–5): click one value or drag across a
   range. Colour chips cycle *only* → *except* → off.
 - Shoots are sections you can fold.
