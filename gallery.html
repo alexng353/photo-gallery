@@ -246,6 +246,7 @@ kbd { background: var(--panel2); border: 1px solid #444; border-bottom-width: 2p
     <tr><td><kbd>Space</kbd> / <kbd>Enter</kbd> / click</td><td>full screen</td></tr>
     <tr><td>click / <kbd>z</kbd> (full screen)</td><td>toggle fit ↔ 100% at that point; drag to pan</td></tr>
     <tr><td><kbd>i</kbd></td><td>EXIF panel in full screen</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd></td><td>copy this photo (full size, PNG) unless text is selected</td></tr>
     <tr><td><kbd>e</kbd> · <kbd>Shift</kbd>+<kbd>E</kbd></td><td>expand/collapse this stack · all stacks</td></tr>
     <tr><td>rating strip</td><td>click one value or drag across a range (✕ ○ 1–5) · double-click: all</td></tr>
     <tr><td>colour chip</td><td>click: <b>only</b> → <b>except</b> → off · right-click: except</td></tr>
@@ -285,10 +286,10 @@ const store = {
   set(k, v) { try { localStorage.setItem("pg:" + k, JSON.stringify(v)); } catch {} },
 };
 
-function toast(msg, err) {
+function toast(msg, err, ms) {
   const t = $("#toast");
   t.textContent = msg; t.className = err ? "err" : ""; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), err ? 6000 : 1600);
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms ?? (err ? 6000 : 1600));
 }
 
 // Until /api/frames answers (it re-reads every sidecar over the NAS, which can
@@ -628,6 +629,38 @@ function undo(redo = false) {
   toast(`${redo ? "Redid" : "Undid"} ${byId.get(op.id).name}`);
 }
 
+// Copy the current frame as a full-size PNG. A secure context (HTTPS,
+// localhost) can use the async clipboard directly. Plain HTTP over the tailnet
+// cannot, so there the server puts it on its own Wayland clipboard, which it
+// only does for a browser on the same machine.
+async function copyPhoto() {
+  const f = byId.get(cur);
+  if (!f) return;
+  // Stays up until the copy settles: a cold file through the NAS takes seconds.
+  toast(`Copying ${f.name}…`, false, 60000);
+  try {
+    if (window.isSecureContext && navigator.clipboard?.write && window.ClipboardItem) {
+      // ClipboardItem takes the promise so the write stays inside the key press.
+      const png = (async () => {
+        const blob = await (await fetch(fullURL(f.id))).blob();
+        const bm = await createImageBitmap(blob);  // applies EXIF orientation
+        const c = new OffscreenCanvas(bm.width, bm.height);
+        c.getContext("2d").drawImage(bm, 0, 0); bm.close();
+        return c.convertToBlob({ type: "image/png" });
+      })();
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    } else {
+      const r = await fetch("/api/copy", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: f.id }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+    }
+    toast(`Copied ${f.name}`);
+  } catch (e) {
+    toast(`Couldn't copy ${f.name}: ${e.message}`, true);
+  }
+}
+
 // ---------------------------------------------------------------- navigation
 function move(d) {
   if (!visible.length) return;
@@ -936,10 +969,15 @@ $("#helpBtn").addEventListener("click", () => ($("#help").hidden = false));
 $("#help").addEventListener("click", () => ($("#help").hidden = true));
 
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches("input[type=text], select")) return;
+  if (e.target.matches?.("input[type=text], select")) return;
   const k = e.key, mod = e.ctrlKey || e.metaKey;
   if (!$("#help").hidden) { if (k === "Escape" || k === "?") $("#help").hidden = true; e.preventDefault(); return; }
   if (mod && (k === "z" || k === "Z")) { e.preventDefault(); return undo(e.shiftKey); }
+  if (mod && !e.shiftKey && (k === "c" || k === "C")) {
+    // Selected text or a text field keeps the normal copy.
+    if (window.getSelection()?.toString() || e.target.closest?.("input, textarea, [contenteditable]")) return;
+    e.preventDefault(); return copyPhoto();
+  }
   if (mod && k === "y") { e.preventDefault(); return undo(true); }
   if (mod || e.altKey) return;
   mouseMoved = false;

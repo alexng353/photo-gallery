@@ -65,9 +65,21 @@ address.
 | `Space` / `Enter` / click | full screen |
 | click / `z` in full screen | toggle fit ↔ 100%, drag to pan |
 | `i` | EXIF panel in full screen |
+| `Ctrl+C` / `Cmd+C` | copy the current photo, full size, as PNG (normal copy when text is selected) |
 | `e` · `Shift+E` | expand/collapse this stack · all stacks |
 | `x` | clear every filter |
 | `?` | help |
+
+### Copying a photo
+
+Over HTTPS or `localhost` the page writes the PNG to the clipboard itself.
+Browsers refuse that on plain HTTP, so there `POST /api/copy` has the server
+put the PNG on its own Wayland clipboard with `wl-copy`. It does this only for
+a browser on the same machine (loopback, or the address the server is bound
+to); anywhere else the page says copy needs HTTPS, localhost, or this machine.
+The server needs `wl-copy` and `WAYLAND_DISPLAY` for this; a systemd user unit
+gets them from the user manager's environment. The clipboard is held by a
+`wl-copy` process in the service, so restarting the service clears it.
 
 ## Sidecars
 

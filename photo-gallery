@@ -21,12 +21,14 @@ Needs exiftool and vipsthumbnail on PATH, plus Pillow.
 import argparse
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +36,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SHOOTS_FILE = os.path.expanduser("~/.config/photo-gallery/shoots")
@@ -424,6 +426,31 @@ def xmp_mtime(path):
 
 
 def make_handler(app, title):
+    def copy_to_clipboard(path):
+        """Put a frame on this machine's Wayland clipboard as a PNG.
+
+        PNG because Chromium and Electron apps (Discord, the browser itself)
+        only paste images offered as image/png on Linux. Level 1 keeps the
+        encode under a second for a 24 MP frame.
+        """
+        if not shutil.which("wl-copy") or not os.environ.get("WAYLAND_DISPLAY"):
+            raise RuntimeError("no Wayland clipboard on the server (wl-copy or WAYLAND_DISPLAY missing)")
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            buf = io.BytesIO()
+            im.save(buf, "PNG", compress_level=1)
+        # wl-copy forks a child that keeps serving the clipboard until
+        # something else is copied. It inherits our stdout/stderr, so piping
+        # them would make run() wait until then; stderr goes to a file instead.
+        with tempfile.TemporaryFile() as err:
+            res = subprocess.run(["wl-copy", "--type", "image/png"], input=buf.getvalue(),
+                                 stdout=subprocess.DEVNULL, stderr=err, timeout=30)
+            if res.returncode:
+                err.seek(0)
+                msg = err.read().decode(errors="replace").strip()
+                raise RuntimeError(f"wl-copy failed: {msg or res.returncode}")
+        return len(buf.getvalue()), im.size
+
     def page():
         # Read per request so edits to the page show up on reload.
         with open(os.path.join(HERE, "gallery.html"), encoding="utf-8") as fh:
@@ -493,6 +520,8 @@ def make_handler(app, title):
                 self.send(404, b"not found", "text/plain")
 
         def do_POST(self):
+            if self.path == "/api/copy":
+                return self.copy()
             if self.path != "/api/mark":
                 return self.send(404, b"not found", "text/plain")
             try:
@@ -503,6 +532,33 @@ def make_handler(app, title):
             except Exception as e:  # surface every failure to the UI
                 self.send(500, json.dumps({"error": str(e)}).encode(),
                           "application/json")
+
+        def copy(self):
+            def reply(code, obj):
+                try:
+                    self.send(code, json.dumps(obj).encode(), "application/json")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the tab went away; the copy itself already happened
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                fid = json.loads(self.rfile.read(n))["id"]
+            except Exception:
+                return reply(400, {"error": "bad request"})
+            if fid not in app.frames:
+                return reply(404, {"error": "no such frame"})
+            # Only a browser on this machine may write this machine's
+            # clipboard. It reaches us from loopback or, through the tailnet
+            # name, from the very address we are bound to.
+            ip = self.client_address[0]
+            if ip not in ("127.0.0.1", "::1", self.server.server_address[0]):
+                return reply(403, {"error": "Copy needs HTTPS/localhost or viewing on this machine"})
+            try:
+                t0 = time.time()
+                size, dims = copy_to_clipboard(app.frames[fid]["full"])
+            except Exception as e:
+                return reply(500, {"error": str(e)})
+            reply(200, {"ok": True, "bytes": size, "width": dims[0], "height": dims[1],
+                        "ms": round((time.time() - t0) * 1000)})
 
     return H
 
